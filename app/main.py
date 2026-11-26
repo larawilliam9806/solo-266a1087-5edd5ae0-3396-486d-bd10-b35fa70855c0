@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
 from .models import MAX_BATCH_SIZE, MAX_DEVICES, PlanRequest
-from .planner import PlanError, solve
+from .planner import MAX_HOP_CONCLUSIONS, PlanError, solve
 
 app = FastAPI(
     title="园区路由器静态路由整表切换排程",
@@ -29,8 +29,16 @@ def constraints() -> dict:
     return {
         "max_devices": MAX_DEVICES,
         "max_batch_size": MAX_BATCH_SIZE,
+        "max_hop_conclusions_per_request": MAX_HOP_CONCLUSIONS,
         "switch_granularity": "per-device whole-table atomic switch",
         "verification": "longest-prefix-match over routing equivalence classes (no per-address enumeration)",
+        "hop_conclusion_reuse": (
+            "per (requirement, address equivalence class): a hop-by-hop verdict is reused "
+            "across switch combinations that differ only on devices never consulted by the "
+            "original verification; consulted-device switches trigger an LPM recompute; "
+            f"at most {MAX_HOP_CONCLUSIONS} reusable verdicts are retained per request, "
+            "then LRU-evicted and recomputed"
+        ),
     }
 
 

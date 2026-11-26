@@ -7,27 +7,38 @@
    结果相同，故每类只验一个代表地址，绝不逐地址穷举。
 2. 换表状态用位掩码表示（第 i 位 = 设备 i 已切到新表）。状态可行性按位掩码
    缓存，每个状态只仿真一次。
-3. 一批切换 S 时，S 内部任意先后顺序都会经过 A∪S 的每个子集，因此转移
+3. **逐跳结论跨换表组合复用**：一次仿真只依赖路径上真正查过表的设备
+   （consulted）当时的旧/新表与静态拓扑。对同一保通要求与同一地址等价类，
+   若两个换表状态在 consulted 设备上的换表情况一致——即差异只落在原校验
+   未查表的设备上——则成功或失败结论（含逐跳路径）原样复用，无需重算。
+   一旦查过表的设备换表，就按当时的最长前缀匹配重新仿真。每个请求最多保留
+   MAX_HOP_CONCLUSIONS 条可复用结论，达上限后按 LRU 淘汰并重算
+   （见 HopConclusionCache）。
+4. 一批切换 S 时，S 内部任意先后顺序都会经过 A∪S 的每个子集，因此转移
    A -> A∪S 合法当且仅当 A∪S 的全部子集都可行。批次大小 ≤ max_batch_size。
-4. BFS 按批数最短搜索（同层优先取大批次），得到批数最少的计划；找不到完整
+5. BFS 按批数最短搜索（同层优先取大批次），得到批数最少的计划；找不到完整
    状态的通路时，输出最小不可行状态的可复现证据（逐跳路径 + 断路/环路原因）。
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from itertools import combinations
 
 from .ipcore import (
     Prefix,
     RouteTableView,
+    SimulationResult,
     Witness,
     decompose,
     parse_prefix,
     prefix_str,
-    simulate,
+    simulate_trace,
 )
 from .models import PlanRequest, Requirement
+
+# 每个请求最多保留的可跨换表组合复用的逐跳校验结论条数
+MAX_HOP_CONCLUSIONS = 1024
 
 
 class PlanError(ValueError):
@@ -45,6 +56,121 @@ class EC:
     exit_node: str
 
 
+@dataclass
+class _Conclusion:
+    """一条可复用的逐跳校验结论。
+
+    consulted_mask：得到该结论的那次仿真实际查过表的设备位掩码。
+    consulted_state：这些被查设备在仿真当时的换表状态（consulted_mask 的子集）。
+    另一个状态 mask 可复用本结论，当且仅当
+        mask & consulted_mask == consulted_state
+    即差异只发生在原校验未查表的设备上。成功与失败结论一视同仁地保留。
+    """
+
+    consulted_mask: int
+    consulted_state: int
+    result: SimulationResult
+
+
+class HopConclusionCache:
+    """按（保通要求, 地址等价类）组织的逐跳结论复用缓存。
+
+    命中条件（键为同一个等价类 ec_index）：
+        mask & consulted_mask == consulted_state
+    含义：本次状态与原校验在所有“查过表的设备”上换表情况完全一致，差异仅在
+    原校验未查表的设备上，转发路径不可能经过这些设备，故结论（成功/失败、
+    原因、逐跳记录、LPM 命中前缀）必然相同，直接复用。
+
+    查过表的设备发生换表时条件不成立，必须按当时的最长前缀匹配重算。
+    容量上限 MAX_HOP_CONCLUSIONS 条，满后按全局 LRU 淘汰最久未用结论，
+    被淘汰结论之后按需重算——只影响性能，不影响正确性。
+    """
+
+    def __init__(self, devices: list[str], old: dict, new: dict, topo, limit: int = MAX_HOP_CONCLUSIONS):
+        if limit < 1:
+            raise PlanError("逐跳结论缓存上限必须 >= 1")
+        self.devices = devices
+        self.old = old
+        self.new = new
+        self.topo = topo
+        self.limit = limit
+        self._bit = {d: 1 << i for i, d in enumerate(devices)}
+        # ec_index -> {cache_key: _Conclusion}，cache_key=(consulted_mask, consulted_state)
+        self._buckets: dict[int, dict[tuple[int, int], _Conclusion]] = {}
+        # 全局 LRU 顺序：key=(ec_index, consulted_mask, consulted_state)，队首最久未用
+        self._lru: OrderedDict[tuple[int, int, int], None] = OrderedDict()
+        # 统计
+        self.stored = 0          # 现存结论条数（<= limit）
+        self.hits = 0            # 复用命中次数（成功与失败都计入）
+        self.misses = 0          # 未命中而重新仿真的次数
+        self.evictions = 0       # 达上限后淘汰并重算的次数
+
+    def _make_view(self, mask: int) -> RouteTableView:
+        tables = {
+            d: (self.new[d] if (mask & self._bit[d]) else self.old[d])
+            for d in self.devices
+        }
+        return RouteTableView(tables, self.topo)
+
+    def _touch(self, key: tuple[int, int, int]) -> None:
+        self._lru.move_to_end(key)
+
+    def _store(
+        self, ec_index: int, consulted_mask: int, consulted_state: int, result: SimulationResult
+    ) -> None:
+        bucket = self._buckets.setdefault(ec_index, {})
+        ckey = (consulted_mask, consulted_state)
+        gkey = (ec_index, consulted_mask, consulted_state)
+        if ckey in bucket:
+            # 同键结论已存在（正常不会发生），仅刷新 LRU
+            self._touch(gkey)
+            return
+        if self.stored >= self.limit:
+            # 全局 LRU 淘汰一条最久未用结论
+            old_gkey, _ = self._lru.popitem(last=False)
+            old_ec, old_cmask, old_cstate = old_gkey
+            old_bucket = self._buckets.get(old_ec)
+            if old_bucket is not None:
+                old_bucket.pop((old_cmask, old_cstate), None)
+                if not old_bucket:
+                    self._buckets.pop(old_ec, None)
+            self.stored -= 1
+            self.evictions += 1
+        bucket[ckey] = _Conclusion(consulted_mask, consulted_state, result)
+        self._lru[gkey] = None
+        self.stored += 1
+
+    def check(self, ec_index: int, ec: EC, mask: int) -> SimulationResult:
+        """返回状态 mask 下该等价类的逐跳结论，优先复用跨组合的既有结论。"""
+        bucket = self._buckets.get(ec_index)
+        if bucket is not None:
+            for (consulted_mask, consulted_state), conclusion in bucket.items():
+                if (mask & consulted_mask) == consulted_state:
+                    # 差异只在原校验未查表的设备上：成功/失败结论原样复用
+                    self._touch((ec_index, consulted_mask, consulted_state))
+                    self.hits += 1
+                    return conclusion.result
+        # 查过表的设备换过表（或尚无结论/已被淘汰）：按当时 LPM 重新仿真
+        view = self._make_view(mask)
+        result = simulate_trace(view, ec.entry, ec.rep_addr, ec.exit_node)
+        self.misses += 1
+        consulted_mask = 0
+        for d in result.consulted:
+            consulted_mask |= self._bit[d]
+        consulted_state = mask & consulted_mask
+        self._store(ec_index, consulted_mask, consulted_state, result)
+        return result
+
+    def stats(self) -> dict:
+        return {
+            "limit": self.limit,
+            "stored": self.stored,
+            "reuse_hits": self.hits,
+            "recomputed": self.misses,
+            "evictions": self.evictions,
+        }
+
+
 def _build_tables(req: PlanRequest) -> tuple[list[str], dict, dict]:
     devices = sorted(req.old_tables)
     old: dict[str, dict[Prefix, str]] = {}
@@ -53,12 +179,6 @@ def _build_tables(req: PlanRequest) -> tuple[list[str], dict, dict]:
         old[d] = {parse_prefix(p): nh for p, nh in req.old_tables[d].routes.items()}
         new[d] = {parse_prefix(p): nh for p, nh in req.new_tables[d].routes.items()}
     return devices, old, new
-
-
-def _effective_table(
-    device: str, switched: bool, old: dict, new: dict
-) -> dict[Prefix, str]:
-    return new[device] if switched else old[device]
 
 
 def _validate_topology(req: PlanRequest, devices: list[str]) -> dict[str, list[str]] | None:
@@ -111,30 +231,27 @@ def _build_ecs(
     return ecs
 
 
-def solve(req: PlanRequest) -> dict:
+def solve(req: PlanRequest, hop_cache_limit: int = MAX_HOP_CONCLUSIONS) -> dict:
     devices, old, new = _build_tables(req)
     topo = _validate_topology(req, devices)
     ecs = _build_ecs(req.requirements, devices, old, new)
 
     n = len(devices)
     full = (1 << n) - 1
-    bit = {d: 1 << i for i, d in enumerate(devices)}
 
-    def make_view(mask: int) -> RouteTableView:
-        tables = {
-            d: _effective_table(d, bool(mask & bit[d]), old, new) for d in devices
-        }
-        return RouteTableView(tables, topo)
+    # 逐跳结论缓存：跨换表组合复用，每请求上限 hop_cache_limit 条
+    hop_cache = HopConclusionCache(devices, old, new, topo, limit=hop_cache_limit)
 
     def find_witness(mask: int) -> Witness:
-        """在状态 mask 下找一条不满足的保通要求，构造逐跳证据。"""
-        view = make_view(mask)
-        for ec in ecs:
-            ok, reason, _ = simulate(view, ec.entry, ec.rep_addr, ec.exit_node)
-            if ok:
+        """在状态 mask 下找一条不满足的保通要求，构造逐跳证据。
+
+        证据的逐跳路径同样取自 hop_cache：命中时复用的就是原校验保留下来的
+        结论，未命中时按当时 LPM 现算并保留，因此证据始终可独立重放。
+        """
+        for ec_index, ec in enumerate(ecs):
+            result = hop_cache.check(ec_index, ec, mask)
+            if result.ok:
                 continue
-            _, first_nh = view.lpm(ec.entry, ec.rep_addr)
-            _, _, hops = simulate(view, ec.entry, ec.rep_addr, ec.exit_node)
             return Witness(
                 switched=[devices[i] for i in range(n) if mask & (1 << i)],
                 requirement_index=ec.req_index,
@@ -142,21 +259,20 @@ def solve(req: PlanRequest) -> dict:
                 dst_ec_prefix=prefix_str(ec.prefix),
                 entry_router=ec.entry,
                 expected_exit=ec.exit_node,
-                reason=reason or ("first_hop_mismatch" if first_nh != ec.exit_node else "failure"),
-                hops=hops,
+                reason=result.reason or "failure",
+                hops=list(result.hops),
             )
         raise PlanError("内部错误：该状态实际可行")
 
-    # 每个状态只仿真一次
+    # 状态可行性按掩码缓存：每个状态的可行性结论只计算一次
     feasible: dict[int, bool] = {}
 
     def is_feasible(mask: int) -> bool:
         if mask in feasible:
             return feasible[mask]
-        view = make_view(mask)
-        for ec in ecs:
-            ok, _, _ = simulate(view, ec.entry, ec.rep_addr, ec.exit_node)
-            if not ok:
+        for ec_index, ec in enumerate(ecs):
+            result = hop_cache.check(ec_index, ec, mask)
+            if not result.ok:
                 feasible[mask] = False
                 return False
         feasible[mask] = True
@@ -164,9 +280,9 @@ def solve(req: PlanRequest) -> dict:
 
     # 起点/终点自身不可行 => 直接给证据
     if not is_feasible(0):
-        return _unsolved(req, devices, find_witness(0), feasible, ecs, n, checked=len(feasible))
+        return _unsolved(devices, find_witness(0), ecs, n, checked=len(feasible), hop_cache=hop_cache)
     if not is_feasible(full):
-        return _unsolved(req, devices, find_witness(full), feasible, ecs, n, checked=len(feasible))
+        return _unsolved(devices, find_witness(full), ecs, n, checked=len(feasible), hop_cache=hop_cache)
 
     # 枚举每个状态可用的批次（大小降序，BFS 同层先尝试大批次）
     def candidate_batches(mask: int) -> list[tuple[int, ...]]:
@@ -218,7 +334,7 @@ def solve(req: PlanRequest) -> dict:
             key=lambda m: m.bit_count(),
         )
         return _unsolved(
-            req, devices, find_witness(bad), feasible, ecs, n, checked=len(feasible)
+            devices, find_witness(bad), ecs, n, checked=len(feasible), hop_cache=hop_cache
         )
 
     # 回溯批次
@@ -240,7 +356,12 @@ def solve(req: PlanRequest) -> dict:
         ],
         "equivalence_class_count": len(ecs),
         "states_checked": len(feasible),
-        "note": "批次内任意先后换表顺序均满足全部保通要求；每等价类只验证一个代表地址",
+        "hop_conclusion_cache": hop_cache.stats(),
+        "note": (
+            "批次内任意先后换表顺序均满足全部保通要求；每等价类只验证一个代表地址；"
+            "逐跳校验结论按（保通要求, 地址等价类, 查表设备换表状态）跨换表组合复用，"
+            "差异仅在未查表设备上时直接沿用成功/失败结论"
+        ),
     }
 
 
@@ -252,19 +373,19 @@ def _addr_text(addr: int, ec: Prefix) -> str:
 
 
 def _unsolved(
-    req: PlanRequest,
     devices: list[str],
     witness: Witness,
-    feasible: dict[int, bool],
     ecs: list[EC],
     n: int,
     checked: int,
+    hop_cache: HopConclusionCache,
 ) -> dict:
     return {
         "status": "unsat",
         "device_count": n,
         "equivalence_class_count": len(ecs),
         "states_checked": checked,
+        "hop_conclusion_cache": hop_cache.stats(),
         "message": "不存在满足全部保通要求的整表切换批次序列",
         "witness": witness.to_dict(),
         "reproduction": [
@@ -284,6 +405,5 @@ def _reason_cn(reason: str) -> str:
         "no_route": "无匹配路由（断路）",
         "wrong_exit": "从非指定出口离开",
         "no_link": "下一跳与当前设备无直连邻接",
-        "first_hop_mismatch": "首跳与指定出口不一致",
     }.get(reason, reason)
 

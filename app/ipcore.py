@@ -134,6 +134,22 @@ class Hop:
 
 
 @dataclass
+class SimulationResult:
+    """一次逐跳仿真的完整结论。
+
+    consulted 是本次校验中真正查过路由表的设备（按首次查表顺序记录）。
+    路径上每一跳的转发决策只取决于这些设备当时的（旧/新）表与静态拓扑，
+    因此只要另一个换表状态在这些设备上与本状态一致，整条结论（含成功/失败、
+    失效原因与逐跳记录）即可原样复用；consulted 之外的设备如何换表都无影响。
+    """
+
+    ok: bool
+    reason: str | None
+    hops: list[Hop]
+    consulted: list[str]
+
+
+@dataclass
 class Witness:
     """无解证据：在某个换表状态下，对某个目的地址的逐跳路径与失效原因。"""
 
@@ -143,7 +159,7 @@ class Witness:
     dst_ec_prefix: str
     entry_router: str
     expected_exit: str
-    reason: str  # loop | no_route | wrong_exit | no_link | first_hop_mismatch
+    reason: str  # loop | no_route | wrong_exit | no_link
     hops: list[Hop] = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -167,6 +183,53 @@ class Witness:
         }
 
 
+def simulate_trace(
+    view: RouteTableView,
+    entry: str,
+    addr: int,
+    expected_exit: str,
+    max_hops: int = 64,
+) -> SimulationResult:
+    """从 entry 逐跳转发 addr，返回完整结论与本次查过表的设备集合。
+
+    consulted 精确覆盖所有执行过 LPM 查表的设备：
+    - 成功/错误出口/无邻接/断路路径上的每个转发节点都查过表；
+    - 环路闭合前最后一跳查过表，闭合节点本身不再查表（其决策此前已记录）；
+    - entry 与 expected_exit 相同的退化情形不产生任何查表，consulted 为空，
+      此时结论与换表状态完全无关，可在任意状态间复用。
+    """
+    hops: list[Hop] = []
+    consulted: list[str] = []
+    consulted_set: set[str] = set()
+    if entry == expected_exit:
+        return SimulationResult(True, None, hops, consulted)
+    cur = entry
+    seen: set[str] = set()
+    for _ in range(max_hops):
+        if cur in seen:
+            # 环路闭合：重复节点已在 hops 中，仅补一条闭合标记
+            hops.append(Hop(cur, None, None, note=f"回到已访问节点 {cur}，形成环路"))
+            return SimulationResult(False, "loop", hops, consulted)
+        seen.add(cur)
+        if cur not in consulted_set:
+            consulted_set.add(cur)
+            consulted.append(cur)
+        matched, nh = view.lpm(cur, addr)
+        if nh is None:
+            hops.append(Hop(cur, prefix_str(matched) if matched else None, None))
+            return SimulationResult(False, "no_route", hops, consulted)
+        hops.append(Hop(cur, prefix_str(matched) if matched else None, nh))
+        if nh == expected_exit:
+            return SimulationResult(True, None, hops, consulted)
+        if nh not in view.nodes:
+            # 非路由器名称 => 直连出口/接口名，与期望出口不符即断路到错误出口
+            return SimulationResult(False, "wrong_exit", hops, consulted)
+        if view.topology is not None and nh not in set(view.topology.get(cur, [])):
+            return SimulationResult(False, "no_link", hops, consulted)
+        cur = nh
+    return SimulationResult(False, "loop", hops, consulted)
+
+
 def simulate(
     view: RouteTableView,
     entry: str,
@@ -174,29 +237,6 @@ def simulate(
     expected_exit: str,
     max_hops: int = 64,
 ) -> tuple[bool, str | None, list[Hop]]:
-    """从 entry 逐跳转发 addr，返回 (是否到达 expected_exit, 失效原因, 逐跳记录)。"""
-    hops: list[Hop] = []
-    if entry == expected_exit:
-        return True, None, hops
-    cur = entry
-    seen: set[str] = set()
-    for _ in range(max_hops):
-        if cur in seen:
-            # 环路闭合：重复节点已在 hops 中，仅补一条闭合标记
-            hops.append(Hop(cur, None, None, note=f"回到已访问节点 {cur}，形成环路"))
-            return False, "loop", hops
-        seen.add(cur)
-        matched, nh = view.lpm(cur, addr)
-        if nh is None:
-            hops.append(Hop(cur, prefix_str(matched) if matched else None, None))
-            return False, "no_route", hops
-        hops.append(Hop(cur, prefix_str(matched) if matched else None, nh))
-        if nh == expected_exit:
-            return True, None, hops
-        if nh not in view.nodes:
-            # 非路由器名称 => 直连出口/接口名，与期望出口不符即断路到错误出口
-            return False, "wrong_exit", hops
-        if view.topology is not None and nh not in set(view.topology.get(cur, [])):
-            return False, "no_link", hops
-        cur = nh
-    return False, "loop", hops
+    """向后兼容包装：只返回 (是否到达 expected_exit, 失效原因, 逐跳记录)。"""
+    result = simulate_trace(view, entry, addr, expected_exit, max_hops=max_hops)
+    return result.ok, result.reason, result.hops
